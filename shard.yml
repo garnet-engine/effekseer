@@ -1,0 +1,11 @@
+name: garnet-effekseer
+version: 0.1.0
+crystal: ">= 1.19.1"
+license: MIT
+dependencies:
+  garnet-jobs:
+    path: ../jobs
+  garnet-graphics:
+    path: ../graphics
+scripts:
+  postinstall: cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release && cmake --build native/build --parallel 6

@@ -1,0 +1,7 @@
+https://github.com/effekseer/Effekseer
+tag 1808
+commit b5700082b49bc5f919610880dafddc90211a9a4e
+vendor/core is Dev/Cpp/Effekseer. The native build links the Effekseer core only.
+The upstream MIT license is included at ../LICENSE.
+Garnet validates the render-priority table after loading the CPU effect tree
+so missing or duplicate entries cannot reach DrawHandle's container iteration.
