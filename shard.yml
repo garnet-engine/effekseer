@@ -4,8 +4,10 @@ crystal: ">= 1.19.1"
 license: MIT
 dependencies:
   garnet-jobs:
-    path: ../jobs
+    github: garnet-engine/jobs
+    branch: main
   garnet-graphics:
-    path: ../graphics
+    github: garnet-engine/graphics
+    branch: main
 scripts:
   postinstall: cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release && cmake --build native/build --parallel 6
