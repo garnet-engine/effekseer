@@ -1,12 +1,11 @@
 require "garnet-graphics"
 require "garnet-jobs"
 
-@[Link(ldflags: "#{__DIR__}/../native/build/libgarnet-effekseer.a #{__DIR__}/../native/build/vendor/core/libEffekseer.a")]
 {% if flag?(:darwin) %}
+  @[Link(ldflags: "#{__DIR__}/../native/build/libgarnet-effekseer.a #{__DIR__}/../native/build/vendor/core/libEffekseer.a")]
   @[Link("c++")]
 {% else %}
-  @[Link("stdc++")]
-  @[Link("pthread")]
+  @[Link(ldflags: "#{__DIR__}/../native/build/libgarnet-effekseer.a #{__DIR__}/../native/build/vendor/core/libEffekseer.a -lstdc++ -lpthread")]
 {% end %}
 lib GarnetEffekseer
   struct Quad
