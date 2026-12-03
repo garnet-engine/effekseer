@@ -33,6 +33,36 @@ lets existing particles finish. All operations on a player belong to its owner
 thread. An asset keeps a copy of the validated bytes and resolves dependencies
 once. Each player has its own manager and parses its own native effect data.
 
+## Controlling a playing effect
+
+Each instance exposes the per-handle controls of the Effekseer manager:
+
+```crystal
+effect = asset.instantiate(seed: 7, dynamic_inputs: [0.5_f32]) # before the first update
+effect.set_dynamic_input(1, 2_f32) # 4 slots: 0...DYNAMIC_INPUT_COUNT
+effect.dynamic_inputs              # => StaticArray[0.5, 2.0, 0.0, 0.0]
+effect.send_trigger(0)             # consumed by the next advance
+effect.color = Garnet::Color.rgba(255, 128, 128, 255) # multiplied into every particle
+effect.speed = 0.5_f32             # playback rate; #time still counts host time
+effect.hide                        # snapshot draws nothing; simulation continues
+effect.target = Garnet::Math::Vec3.new(0, 2, 0) # homing ("attraction to target") nodes
+effect.layer = 3                   # reported as Frame#layer; every layer is captured
+```
+
+Dynamic inputs start at `Asset#default_dynamic_inputs` and keep their value
+after the effect ends. Effekseer evaluates some dynamic equations when
+particles spawn (pass `dynamic_inputs:` or set them before the first
+`advance`) and others every update. A backward `seek` replays the effect with
+the current inputs, color, speed, target and layer; triggers sent earlier are
+not replayed. `pause`/`resume` hold the playhead as before.
+
+For tools, an asset also reports `node_count` (nodes below the root), `term`
+(minimum and maximum lifetime in 60 Hz frames, `infinite?` for looping
+emitters), `triggers` (external trigger indices the effect reacts to) and
+`dependencies` (color, normal and distortion textures, sounds, models,
+materials and curves, by path). Effekseer has no names for dynamic inputs;
+they are numbered.
+
 ## Supported profile
 
 - EFKE container version 0 with runtime binary versions `1500` through `1810`
@@ -64,8 +94,10 @@ produce `native/build/garnet-effekseer.lib` and `native/build/Effekseer.lib`. Th
 playback, ribbons and the shared GPU pixel fixture.
 
 Fixture provenance at the [pinned commit](https://github.com/effekseer/Effekseer/tree/b5700082b49bc5f919610880dafddc90211a9a4e)
-is `Examples/Resources/square_r.efkefc` and
-`Dev/Cpp/Test/Resource/Simple_Ribbon_Parent.efk`. Both are copied unchanged. The distortion fixture retains one sprite subtree
+is `Examples/Resources/square_r.efkefc`, `Examples/Resources/TriggerLaser.efkefc`
+and `Dev/Cpp/Test/Resource/Simple_Ribbon_Parent.efk`. They are copied unchanged.
+`dynamic_inputs.efkefc` is generated from `square_r` by
+`spec/fixtures/dynamic_inputs.cr` (see `spec/fixtures/README.md`). The distortion fixture retains one sprite subtree
 from the upstream Benediction export.
 
 For manual publication and scheduled ECS playback, see the optional [effekseer scene adapter](../effekseer-scene/README.md).

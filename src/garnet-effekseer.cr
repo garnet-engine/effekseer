@@ -65,6 +65,22 @@ lib GarnetEffekseer
   fun capture = gef_capture(player : Void*) : UInt8*
   fun quad_count = gef_quad_count(player : Void*) : Int32
   fun quads = gef_quads(player : Void*) : Quad*
+  fun default_dynamic_inputs = gef_default_dynamic_inputs(player : Void*, values : Float32*)
+  fun node_count = gef_node_count(player : Void*) : Int32
+  fun term = gef_term(player : Void*, min : Int32*, max : Int32*)
+  fun trigger_mask = gef_trigger_mask(player : Void*) : UInt32
+  fun dependency_count = gef_dependency_count(player : Void*, kind : Int32) : Int32
+  fun dependency_path = gef_dependency_path(player : Void*, kind : Int32, index : Int32) : UInt16*
+  fun set_dynamic_input = gef_set_dynamic_input(player : Void*, index : Int32, value : Float32) : Bool
+  fun dynamic_input = gef_dynamic_input(player : Void*, index : Int32) : Float32
+  fun send_trigger = gef_send_trigger(player : Void*, index : Int32) : Bool
+  fun set_color = gef_set_color(player : Void*, r : UInt8, g : UInt8, b : UInt8, a : UInt8)
+  fun set_speed = gef_set_speed(player : Void*, speed : Float32)
+  fun speed = gef_speed(player : Void*) : Float32
+  fun set_target = gef_set_target(player : Void*, x : Float32, y : Float32, z : Float32)
+  fun set_layer = gef_set_layer(player : Void*, layer : Int32) : Bool
+  fun layer = gef_layer(player : Void*) : Int32
+  fun set_shown = gef_set_shown(player : Void*, shown : Bool)
 end
 
 module Garnet::Effekseer
@@ -103,6 +119,44 @@ module Garnet::Effekseer
     life_min : Float32,
     life_max : Float32,
     emissive : Float32
+
+  # Number of dynamic input slots and trigger indices per effect instance.
+  DYNAMIC_INPUT_COUNT = 4
+  TRIGGER_COUNT       = 4
+  # Effekseer layers are `0...LAYER_COUNT`.
+  LAYER_COUNT = 32
+
+  alias DynamicInputs = StaticArray(Float32, 4)
+
+  # How long an effect can last, in Effekseer frames (60 per second).
+  #
+  # `max_frames` is `Int32::MAX` when some node spawns or lives forever.
+  record Term, min_frames : Int32, max_frames : Int32 do
+    # Whether the effect can run forever (for example a looping emitter).
+    def infinite? : Bool
+      max_frames == Int32::MAX
+    end
+
+    # Earliest time at which the effect can end.
+    def min : Time::Span
+      (min_frames / 60.0).seconds
+    end
+
+    # Latest time at which the effect can end, or `nil` when it is infinite.
+    def max : Time::Span?
+      (max_frames / 60.0).seconds unless infinite?
+    end
+  end
+
+  # Files an effect refers to, by kind, as written in the effect.
+  record Dependencies,
+    color_textures : Array(String),
+    normal_textures : Array(String),
+    distortion_textures : Array(String),
+    sounds : Array(String),
+    models : Array(String),
+    materials : Array(String),
+    curves : Array(String)
 
   record Particle,
     positions : StaticArray(Float32, 8),
@@ -151,9 +205,11 @@ module Garnet::Effekseer
 
   class Frame
     getter drawing : G::Drawing
+    # Effekseer layer of the instance that produced the frame (`Instance#layer`).
+    getter layer : Int32
     @textures : Array(G::Texture)
 
-    def initialize(@particles : Array(Particle), @drawing, @textures = [] of G::Texture)
+    def initialize(@particles : Array(Particle), @drawing, @textures = [] of G::Texture, *, @layer : Int32 = 0)
     end
 
     def particles : Array(Particle)
@@ -240,6 +296,15 @@ module Garnet::Effekseer
     SUPPORTED_LEGACY_VERSIONS = {7_u32, 13_u32, 1500_u32, 1610_u32, 1710_u32, 1800_u32, 1801_u32, 1802_u32, 1808_u32, 1810_u32}
 
     getter runtime_version : Int32 = 0
+    # Dynamic input values each instance starts with unless
+    # `#instantiate` overrides them.
+    getter default_dynamic_inputs : DynamicInputs = DynamicInputs.new(0_f32)
+    # Number of nodes in the effect tree, not counting the root.
+    getter node_count : Int32 = 0
+    # How long the effect can last.
+    getter term : Term = Term.new(0, 0)
+    @triggers = [] of Int32
+    @dependencies = Dependencies.new([] of String, [] of String, [] of String, [] of String, [] of String, [] of String, [] of String)
     @bytes : Bytes
     @textures = [] of G::Texture
     @paths = [] of String
@@ -299,6 +364,7 @@ module Garnet::Effekseer
           @textures << texture
         end
         read_gpu_emitters(native)
+        read_metadata(native)
       ensure
         GarnetEffekseer.free(native)
       end
@@ -312,9 +378,37 @@ module Garnet::Effekseer
       @gpu_emitters.dup
     end
 
-    def instantiate(seed : Int32 = 0, capacity : Int32 = 4096) : Instance
+    # External trigger indices (`Instance#send_trigger`) that start, stop or
+    # generate emission, or remove particles, somewhere in the effect.
+    def triggers : Array(Int32)
+      @triggers.dup
+    end
+
+    # Every file the effect refers to, including those `Asset` does not load
+    # (normal maps, sounds, models, materials and curves).
+    def dependencies : Dependencies
+      d = @dependencies
+      Dependencies.new(d.color_textures.dup, d.normal_textures.dup, d.distortion_textures.dup,
+        d.sounds.dup, d.models.dup, d.materials.dup, d.curves.dup)
+    end
+
+    # Starts a new instance. *dynamic_inputs* replaces
+    # `#default_dynamic_inputs` (up to four values, the rest keep their
+    # defaults) before the effect's first update, so parameters Effekseer
+    # reads when particles spawn see them.
+    def instantiate(seed : Int32 = 0, capacity : Int32 = 4096, *, dynamic_inputs : Enumerable(Float32)? = nil) : Instance
       raise ArgumentError.new("Particle capacity must be in 1..65536") unless (1..65536).includes?(capacity)
-      Instance.new(open(capacity), @textures, seed)
+      native = open(capacity)
+      if values = dynamic_inputs
+        begin
+          Instance.validate_dynamic_inputs(values)
+          values.each_with_index { |value, index| GarnetEffekseer.set_dynamic_input(native, index, value) }
+        rescue ex
+          GarnetEffekseer.free(native)
+          raise ex
+        end
+      end
+      Instance.new(native, @textures, seed)
     end
 
     private def read_gpu_emitters(native : Void*) : Nil
@@ -336,6 +430,24 @@ module Garnet::Effekseer
           emissive: info.emissive
         )
       end
+    end
+
+    private def read_metadata(native : Void*) : Nil
+      defaults = DynamicInputs.new(0_f32)
+      GarnetEffekseer.default_dynamic_inputs(native, defaults.to_unsafe)
+      @default_dynamic_inputs = defaults
+      @node_count = GarnetEffekseer.node_count(native)
+      min = max = 0
+      GarnetEffekseer.term(native, pointerof(min), pointerof(max))
+      @term = Term.new(min, max)
+      mask = GarnetEffekseer.trigger_mask(native)
+      @triggers = (0...32).select { |index| mask.bit(index) == 1 }
+      paths = (0..6).map do |kind|
+        Array(String).new(GarnetEffekseer.dependency_count(native, kind)) do |index|
+          String.from_utf16(GarnetEffekseer.dependency_path(native, kind, index))[0]
+        end
+      end
+      @dependencies = Dependencies.new(paths[0], paths[1], paths[2], paths[3], paths[4], paths[5], paths[6])
     end
 
     def self.map_blend(code : Int32) : G::DirectBlend
@@ -408,6 +520,122 @@ module Garnet::Effekseer
       end
     end
 
+    # Whether `#snapshot` draws the effect. A hidden effect keeps simulating.
+    getter? visible = true
+    @color : Garnet::Color = Garnet::Color::WHITE
+    @target : Garnet::Math::Vec3? = nil
+
+    # Raises `ArgumentError` unless *values* holds at most four finite numbers.
+    def self.validate_dynamic_inputs(values : Enumerable(Float32)) : Nil
+      raise ArgumentError.new("Effekseer has #{DYNAMIC_INPUT_COUNT} dynamic inputs") if values.size > DYNAMIC_INPUT_COUNT
+      raise ArgumentError.new("Effekseer dynamic inputs must be finite") unless values.all?(&.finite?)
+    end
+
+    # Value of dynamic input *index* (`0...DYNAMIC_INPUT_COUNT`). It starts at
+    # the asset's default and keeps its value after the effect ends.
+    def dynamic_input(index : Int32) : Float32
+      check_dynamic_input(index)
+      GarnetEffekseer.dynamic_input(handle, index)
+    end
+
+    # All four dynamic input values.
+    def dynamic_inputs : DynamicInputs
+      native = handle
+      DynamicInputs.new { |index| GarnetEffekseer.dynamic_input(native, index) }
+    end
+
+    # Sets dynamic input *index* to the finite *value*. Effekseer reads inputs
+    # when it evaluates the effect's dynamic equations, which can be at
+    # spawn time or every update depending on the parameter.
+    def set_dynamic_input(index : Int32, value : Float32) : Nil
+      check_dynamic_input(index)
+      raise ArgumentError.new("Effekseer dynamic inputs must be finite") unless value.finite?
+      GarnetEffekseer.set_dynamic_input(handle, index, value)
+    end
+
+    # Sets the first `values.size` dynamic inputs.
+    def dynamic_inputs=(values : Enumerable(Float32)) : Nil
+      Instance.validate_dynamic_inputs(values)
+      native = handle
+      values.each_with_index { |value, index| GarnetEffekseer.set_dynamic_input(native, index, value) }
+    end
+
+    # Sends external trigger *index* (`0...TRIGGER_COUNT`). Effekseer consumes
+    # triggers on the next `#advance`. Returns `false` once the effect has
+    # ended. `Asset#triggers` lists the indices the effect reacts to.
+    def send_trigger(index : Int32) : Bool
+      raise ArgumentError.new("Effekseer trigger index must be in 0...#{TRIGGER_COUNT}") unless 0 <= index < TRIGGER_COUNT
+      GarnetEffekseer.send_trigger(handle, index)
+    end
+
+    # Color multiplied into every particle. Defaults to white.
+    def color : Garnet::Color
+      handle
+      @color
+    end
+
+    # Multiplies every particle's color by *color* (sRGB-encoded to 8 bits,
+    # as Effekseer stores particle colors).
+    def color=(color : Garnet::Color) : Nil
+      r, g, b, a = color.to_rgba8
+      GarnetEffekseer.set_color(handle, r, g, b, a)
+      @color = color
+    end
+
+    # Playback rate. `1` is normal speed, `0` freezes the effect.
+    def speed : Float32
+      GarnetEffekseer.speed(handle)
+    end
+
+    # Sets the playback rate to a finite, nonnegative *speed*. `#time` still
+    # counts the deltas passed to `#advance`; the effect moves `speed` times
+    # as far.
+    def speed=(speed : Float32) : Nil
+      raise ArgumentError.new("Effekseer speed must be finite and nonnegative") unless speed.finite? && speed >= 0
+      GarnetEffekseer.set_speed(handle, speed)
+    end
+
+    # Shows or hides the effect in `#snapshot`. Simulation continues.
+    def visible=(visible : Bool) : Nil
+      GarnetEffekseer.set_shown(handle, visible)
+      @visible = visible
+    end
+
+    def show : Nil
+      self.visible = true
+    end
+
+    def hide : Nil
+      self.visible = false
+    end
+
+    # Target location that homing nodes ("attraction to target") move
+    # towards, in the effect's space; `nil` until set.
+    def target : Garnet::Math::Vec3?
+      handle
+      @target
+    end
+
+    def target=(target : Garnet::Math::Vec3) : Nil
+      raise ArgumentError.new("Effekseer target must be finite") unless target.x.finite? && target.y.finite? && target.z.finite?
+      GarnetEffekseer.set_target(handle, target.x, target.y, target.z)
+      @target = target
+    end
+
+    # Effekseer layer (`0...LAYER_COUNT`), reported as `Frame#layer` so
+    # renderers can route effects. Every layer is captured.
+    def layer : Int32
+      GarnetEffekseer.layer(handle)
+    end
+
+    def layer=(layer : Int32) : Nil
+      raise ArgumentError.new("Effekseer layer must be in 0...#{LAYER_COUNT}") unless GarnetEffekseer.set_layer(handle, layer)
+    end
+
+    private def check_dynamic_input(index : Int32) : Nil
+      raise ArgumentError.new("Effekseer dynamic input index must be in 0...#{DYNAMIC_INPUT_COUNT}") unless 0 <= index < DYNAMIC_INPUT_COUNT
+    end
+
     # Sets the 3D camera basis vectors so billboarded sprites, rings, tracks
     # and GPU particles face a 3D perspective camera.
     def set_camera(right : Garnet::Math::Vec3, up : Garnet::Math::Vec3, forward : Garnet::Math::Vec3) : Nil
@@ -443,7 +671,9 @@ module Garnet::Effekseer
     end
 
     # Moves the effect to *time*. Seeking forward simulates the gap; seeking
-    # backward restarts the effect with its seed and simulates from zero.
+    # backward restarts the effect with its seed and simulates from zero,
+    # keeping the current dynamic inputs, color, speed, target and layer.
+    # Triggers sent before the seek are not replayed.
     def seek(time : Time::Span) : Nil
       raise ArgumentError.new("Effekseer seek time must be nonnegative") if time < Time::Span.zero
       if time < @time
@@ -503,7 +733,7 @@ module Garnet::Effekseer
           quad.uv_distortion_intensity, shift
         )
       end
-      Frame.new(particles, drawing_for(particles), @textures)
+      Frame.new(particles, drawing_for(particles), @textures, layer: GarnetEffekseer.layer(native))
     end
 
     # Frees the native effect instance. Call it on the owner thread.
