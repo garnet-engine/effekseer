@@ -4,6 +4,9 @@ require "garnet-jobs"
 {% if flag?(:darwin) %}
   @[Link(ldflags: "#{__DIR__}/../native/build/libgarnet-effekseer.a #{__DIR__}/../native/build/vendor/core/libEffekseer.a")]
   @[Link("c++")]
+{% elsif flag?(:win32) %}
+  # MSVC's objects name their C++ runtime (msvcprt) themselves.
+  @[Link(ldflags: "\"#{__DIR__}/../native/build/garnet-effekseer.lib\" \"#{__DIR__}/../native/build/Effekseer.lib\"")]
 {% else %}
   @[Link(ldflags: "#{__DIR__}/../native/build/libgarnet-effekseer.a #{__DIR__}/../native/build/vendor/core/libEffekseer.a -lstdc++ -lpthread")]
 {% end %}
