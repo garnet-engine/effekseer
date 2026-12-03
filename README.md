@@ -57,8 +57,10 @@ fallback chunk. The adapter uses a fixed 2D view. Perspective and camera-facing
 3D behavior require additional work.
 
 Run `cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release` and
-`cmake --build native/build --parallel 6` from this shard, or install it as a
-path dependency to use its postinstall hook. The workspace
+`cmake --build native/build --config Release --parallel 6` from this shard, or
+install it as a path dependency to use its postinstall hook. On Windows the
+same commands need CMake and Visual Studio 2022 with the C++ workload; they
+produce `native/build/garnet-effekseer.lib` and `native/build/Effekseer.lib`. The workspace
 `scripts/check-composition` modes build the core and exercise deterministic
 playback, ribbons and the shared GPU pixel fixture.
 
