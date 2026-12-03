@@ -35,26 +35,25 @@ once. Each player has its own manager and parses its own native effect data.
 
 ## Supported profile
 
-- EFKE container version 0 with a first runtime chunk at version 1610.
-  Raw SKFE versions 7 and 13 cover the legacy ribbon and distortion fixtures.
-- Unlit sprites in an orthographic XY plane and connected ribbons with linear
-  segments, stretched UVs and authored width. Snapshots convert to Garnet Y-down.
-- Packed per-corner color, color textures supplied by path, nearest/linear
-  sampling, and normal, additive and multiply blending. Consecutive matching
-  draws batch without changing callback order.
-- Bounded container chunk reads, capped collector capacity and explicit errors
-  for unsupported nodes, materials and dependencies. Use trusted editor exports
-  with the pinned native parser.
-
-Back-distortion sprites capture a projected tangent and binormal and sample the
-preceding Garnet backdrop under their alpha coverage. Use
-`Asset.with_textures(bytes) { |path, kind| ... }` to distinguish color images
-from linear RG distortion maps. Matching consecutive sprites share a map pass.
-Custom materials, GPU simulation, rings, models, tracks, depth interactions,
-advanced texture stages and sound remain open. The first
-runtime chunk controls format selection, including exports that carry an older
-fallback chunk. The adapter uses a fixed 2D view. Perspective and camera-facing
-3D behavior require additional work.
+- EFKE container version 0 with runtime binary versions `1500` through `1810`
+  (including Effekseer 1.6 `1610`, 1.7 `1710` and 1.8 `1800..1810`), plus raw
+  `SKFE` legacy versions `7` and `13`.
+- Node renderers: Sprites (all billboard modes including 3D camera-facing via
+  `Instance#set_camera`), Ribbons (stretch and tiled UVs), Rings (radial
+  tessellation with inner/center/outer colors and start/end fade), Tracks
+  (connected width/color trails), Models (procedural and external mesh faces),
+  and Effekseer 1.8 GPU Compute Particles (`Asset#gpu_emitters` metadata +
+  deterministic CPU simulation fallback).
+- Advanced renderer parameters preserved on each `Particle` and lowered into
+  3D draws via `Frame#draws_3d`: alpha/UV-distortion/blend texture slots,
+  `TextureBlendType`, `AlphaCutoff`, `SoftParticleDistance` (`soft_depth` +
+  `reads_scene_depth`), `EmissiveScaling`, `ZWrite`, and back-distortion
+  displacement passes.
+- Packed per-corner color, color and linear distortion textures supplied by
+  path, nearest/linear sampling, and normal, additive and multiply blending.
+  Consecutive matching draws batch without changing callback order.
+- Bounded container chunk reads, capped collector capacity and validated
+  texture indices. Use trusted editor exports with the pinned native parser.
 
 Run `cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release` and
 `cmake --build native/build --config Release --parallel 6` from this shard, or
