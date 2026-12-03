@@ -1,5 +1,6 @@
 #include <Effekseer.h>
 #include <Effekseer.Modules.h>
+#include <Effekseer/Effekseer.EffectNode.h>
 #include <Effekseer/Model/Effekseer.Model.h>
 #include <Effekseer/Parameter/Effekseer.Parameters.h>
 #include <Effekseer/Renderer/Effekseer.GpuParticles.h>
@@ -645,6 +646,16 @@ struct Player {
     E::RefPtr<GarnetGpuParticleFactory> gpu_factory;
     E::RefPtr<GarnetGpuParticleSystem> gpu_system;
     E::Handle handle = -1;
+    // Per-handle playback state. gef_play reapplies it to each new handle so
+    // a backward seek (which replays the effect) keeps the caller's values.
+    std::array<float, 4> dynamic_inputs{};
+    E::Color color{255, 255, 255, 255};
+    bool has_color = false;
+    float speed = 1.0f;
+    E::Vector3D target{0.0f, 0.0f, 0.0f};
+    bool has_target = false;
+    int32_t layer = 0;
+    bool shown = true;
 
     explicit Player(int32_t capacity)
         : manager(E::Manager::Create(capacity)),
@@ -679,6 +690,38 @@ static const char* validate_node(E::EffectNode* node) {
     return nullptr;
 }
 
+static int32_t count_nodes(E::EffectNode* node) {
+    int32_t count = 0;
+    for (int i = 0; i < node->GetChildrenCount(); ++i) count += 1 + count_nodes(node->GetChild(i));
+    return count;
+}
+
+static void collect_triggers(E::EffectNode* node, uint32_t& mask) {
+    auto mark = [&mask](const E::TriggerValues& trigger) {
+        if (trigger.type == E::TriggerType::ExternalTrigger && trigger.index < 32) mask |= 1u << trigger.index;
+    };
+    if (node->GetType() != E::EffectNodeType::Root) {
+        const auto& common = static_cast<E::EffectNodeImplemented*>(node)->CommonValues;
+        mark(common.Generation.TriggerToStart);
+        mark(common.Generation.TriggerToStop);
+        mark(common.Generation.TriggerToGenerate);
+        mark(common.Removal.TriggerToRemove);
+    }
+    for (int i = 0; i < node->GetChildrenCount(); ++i) collect_triggers(node->GetChild(i), mask);
+}
+
+static bool playing(Player* player) { return player->handle >= 0 && player->manager->Exists(player->handle); }
+
+static void apply_state(Player* player) {
+    const auto handle = player->handle;
+    auto& manager = player->manager;
+    for (int32_t i = 0; i < 4; ++i) manager->SetDynamicInput(handle, i, player->dynamic_inputs[i]);
+    if (player->has_color) manager->SetAllColor(handle, player->color);
+    manager->SetSpeed(handle, player->speed);
+    if (player->has_target) manager->SetTargetLocation(handle, player->target);
+    manager->SetLayer(handle, player->layer);
+}
+
 extern "C" {
 Player* gef_load(const uint8_t* bytes, int32_t size, int32_t capacity, char* error, int32_t error_size) {
     try {
@@ -693,6 +736,7 @@ Player* gef_load(const uint8_t* bytes, int32_t size, int32_t capacity, char* err
             std::snprintf(error, error_size, "%s", reason);
             return nullptr;
         }
+        player->dynamic_inputs = effect.GetDefaultDynamicInputs();
         return player.release();
     } catch (const std::exception& exception) {
         std::snprintf(error, error_size, "%s", exception.what());
@@ -719,6 +763,7 @@ bool gef_play(Player* player, int32_t seed) {
     player->handle = player->manager->Play(player->effect, 0, 0, 0);
     if (player->handle < 0) return false;
     player->manager->SetRandomSeed(player->handle, seed);
+    apply_state(player);
     return true;
 }
 void gef_update(Player* player, float frames) {
@@ -727,7 +772,7 @@ void gef_update(Player* player, float frames) {
     ctx.CoordinateReversed = false;
     player->gpu_system->ComputeFrame(ctx);
 }
-bool gef_alive(Player* player) { return player->handle >= 0 && player->manager->Exists(player->handle); }
+bool gef_alive(Player* player) { return playing(player); }
 void gef_stop(Player* player, bool drain) {
     if (player->handle < 0) return;
     if (drain) player->manager->StopRoot(player->handle);
@@ -740,8 +785,11 @@ void gef_stop(Player* player, bool drain) {
 const char* gef_capture(Player* player) {
     player->collector->quads.clear();
     player->collector->error = nullptr;
-    if (player->handle >= 0) {
-        player->manager->DrawHandle(player->handle);
+    if (player->handle >= 0 && player->shown) {
+        // Draw every layer: the layer is reported to Garnet, not used to cull.
+        E::Manager::DrawParameter parameter;
+        parameter.CameraCullingMask = -1;
+        player->manager->DrawHandle(player->handle, parameter);
         E::GpuParticleSystem::Context ctx{};
         ctx.CoordinateReversed = false;
         player->gpu_system->RenderFrame(ctx);
@@ -750,4 +798,94 @@ const char* gef_capture(Player* player) {
 }
 int32_t gef_quad_count(Player* player) { return static_cast<int32_t>(player->collector->quads.size()); }
 const Quad* gef_quads(Player* player) { return player->collector->quads.data(); }
+
+// Effect metadata.
+void gef_default_dynamic_inputs(Player* player, float* out) {
+    const auto values = player->effect->GetDefaultDynamicInputs();
+    std::copy(values.begin(), values.end(), out);
+}
+int32_t gef_node_count(Player* player) { return count_nodes(player->effect->GetRoot()); }
+void gef_term(Player* player, int32_t* min, int32_t* max) {
+    const auto term = player->effect->CalculateTerm();
+    *min = term.TermMin;
+    *max = term.TermMax;
+}
+uint32_t gef_trigger_mask(Player* player) {
+    uint32_t mask = 0;
+    collect_triggers(player->effect->GetRoot(), mask);
+    return mask;
+}
+// Kinds: 0 color, 1 normal, 2 distortion image, 3 sound, 4 model, 5 material, 6 curve.
+int32_t gef_dependency_count(Player* player, int32_t kind) {
+    const auto& effect = player->effect;
+    switch (kind) {
+    case 0: return effect->GetColorImageCount();
+    case 1: return effect->GetNormalImageCount();
+    case 2: return effect->GetDistortionImageCount();
+    case 3: return effect->GetWaveCount();
+    case 4: return effect->GetModelCount();
+    case 5: return effect->GetMaterialCount();
+    case 6: return effect->GetCurveCount();
+    default: return 0;
+    }
+}
+const char16_t* gef_dependency_path(Player* player, int32_t kind, int32_t index) {
+    if (index < 0 || index >= gef_dependency_count(player, kind)) return nullptr;
+    const auto& effect = player->effect;
+    switch (kind) {
+    case 0: return effect->GetColorImagePath(index);
+    case 1: return effect->GetNormalImagePath(index);
+    case 2: return effect->GetDistortionImagePath(index);
+    case 3: return effect->GetWavePath(index);
+    case 4: return effect->GetModelPath(index);
+    case 5: return effect->GetMaterialPath(index);
+    case 6: return effect->GetCurvePath(index);
+    default: return nullptr;
+    }
+}
+
+// Per-handle playback state. Setters record the value and push it to the
+// playing handle; gef_play reapplies the record to the next handle.
+bool gef_set_dynamic_input(Player* player, int32_t index, float value) {
+    if (index < 0 || index >= 4) return false;
+    player->dynamic_inputs[index] = value;
+    if (playing(player)) player->manager->SetDynamicInput(player->handle, index, value);
+    return true;
+}
+float gef_dynamic_input(Player* player, int32_t index) {
+    if (index < 0 || index >= 4) return 0.0f;
+    return playing(player) ? player->manager->GetDynamicInput(player->handle, index) : player->dynamic_inputs[index];
+}
+bool gef_send_trigger(Player* player, int32_t index) {
+    if (index < 0 || index >= 4 || !playing(player)) return false;
+    player->manager->SendTrigger(player->handle, index);
+    return true;
+}
+void gef_set_color(Player* player, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    player->color = E::Color(r, g, b, a);
+    player->has_color = true;
+    if (playing(player)) player->manager->SetAllColor(player->handle, player->color);
+}
+void gef_set_speed(Player* player, float speed) {
+    player->speed = speed;
+    if (playing(player)) player->manager->SetSpeed(player->handle, speed);
+}
+float gef_speed(Player* player) {
+    return playing(player) ? player->manager->GetSpeed(player->handle) : player->speed;
+}
+void gef_set_target(Player* player, float x, float y, float z) {
+    player->target = E::Vector3D(x, y, z);
+    player->has_target = true;
+    if (playing(player)) player->manager->SetTargetLocation(player->handle, player->target);
+}
+bool gef_set_layer(Player* player, int32_t layer) {
+    if (layer < 0 || layer >= E::Manager::LayerCount) return false;
+    player->layer = layer;
+    if (playing(player)) player->manager->SetLayer(player->handle, layer);
+    return true;
+}
+int32_t gef_layer(Player* player) {
+    return playing(player) ? player->manager->GetLayer(player->handle) : player->layer;
+}
+void gef_set_shown(Player* player, bool shown) { player->shown = shown; }
 }
